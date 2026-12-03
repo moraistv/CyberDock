@@ -24,6 +24,8 @@ services:
       - ASAAS_API_KEY=${ASAAS_API_KEY}
       - ASAAS_WEBHOOK_TOKEN=${ASAAS_WEBHOOK_TOKEN}
       - ASAAS_BASE_URL=${ASAAS_BASE_URL:-}
+      - FULL_EMAIL_FROM=${FULL_EMAIL_FROM:-}
+      - RESEND_API_KEY=${RESEND_API_KEY:-}
     restart: always
 
   # Optional: PostgreSQL if not using a separate Coolify DB resource

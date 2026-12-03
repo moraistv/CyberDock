@@ -2076,6 +2076,7 @@ async function marcarFeito(key) {
 async function initializeDatabase() {
     try {
         await syncDatabaseSchema();
+        await require('../router/full').initializeFull();
         // Fora da transação de schema, para não disputar lock com as telas.
         await applyUnifiedSalesView();
         await seedInitialData();

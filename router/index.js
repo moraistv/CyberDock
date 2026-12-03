@@ -14,6 +14,7 @@ const billingRouter = require('./billing');
 const historyRoutes = require('./history'); // Importa a nova rota
 const kitParentRouter = require('./kit-parent');
 const returnsRouter = require('./returns');
+const { router: fullRouter } = require('./full');
 
 router.get('/', (req, res) => {
   res.send('API Cyberdock backend rodando.');
@@ -35,5 +36,6 @@ router.use('/billing', billingRouter);
 router.use('/history', historyRoutes); // Registra a nova rota
 router.use('/kit-parent', kitParentRouter);
 router.use('/returns', returnsRouter);
+router.use('/full', fullRouter);
 
 module.exports = router;
