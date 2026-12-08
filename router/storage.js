@@ -13,6 +13,17 @@ const { requireMasterWithMessage } = require('../utils/authMiddleware');
 
 const router = express.Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'seu-segredo-super-secreto-para-jwt';
+const SKU_CODE_ERROR = 'Informe um código SKU de até 255 caracteres.';
+const normalizeSkuCode = (value) => typeof value === 'string' ? value.trim() : '';
+const validSkuCode = (value) => value.length > 0 && [...value].length <= 255 && !/[\u0000]/.test(value);
+const lockSkuCodes = (client, userId) => client.query('SELECT pg_advisory_xact_lock(101739412, hashtext($1))', [userId]);
+const skuCodeExists = async (client, userId, sku, excludedId = null) => {
+  const { rowCount } = await client.query(
+    'SELECT 1 FROM public.skus WHERE user_id = $1 AND UPPER(TRIM(sku)) = UPPER(TRIM($2)) AND id IS DISTINCT FROM $3::integer LIMIT 1',
+    [userId, sku, excludedId]
+  );
+  return rowCount > 0;
+};
 
 /* --- Movimentação de estoque: tipos aceitos e normalização ---
  *
@@ -615,7 +626,6 @@ router.get('/user/:userId/skus', authenticateToken, async (req, res) => {
 router.post('/user/:userId/skus', authenticateToken, somenteMasterAltera, async (req, res) => {
   const { userId } = req.params;
   const {
-    sku,
     descricao,
     dimensoes,
     quantidade,
@@ -627,6 +637,8 @@ router.post('/user/:userId/skus', authenticateToken, somenteMasterAltera, async 
     monthly_price,
     monthly_start_date
   } = req.body;
+  const sku = normalizeSkuCode(req.body.sku);
+  if (!validSkuCode(sku)) return res.status(400).json({ error: SKU_CODE_ERROR });
 
   // Kit não guarda peso próprio (é a soma das peças); para SKU o peso é opcional.
   const pesoKg = is_kit ? null : normalizarPesoKg(req.body.peso_kg);
@@ -662,14 +674,8 @@ router.post('/user/:userId/skus', authenticateToken, somenteMasterAltera, async 
     await client.query('BEGIN');
 
     // VALIDAÇÃO ADICIONAL: Verificar se já existe um SKU com o mesmo código para este usuário
-    console.log('🔍 [BACKEND] Verificando se SKU já existe para o usuário:', userId);
-    const existingSkuCheck = await client.query(
-      'SELECT id, sku FROM public.skus WHERE user_id = $1 AND sku = $2',
-      [userId, sku]
-    );
-
-    if (existingSkuCheck.rows.length > 0) {
-      console.log('⚠️ [BACKEND] SKU já existe para este usuário:', existingSkuCheck.rows[0]);
+    await lockSkuCodes(client, userId);
+    if (await skuCodeExists(client, userId, sku)) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: `O SKU '${sku}' já existe para este usuário.` });
     }
@@ -769,6 +775,9 @@ router.post('/user/:userId/skus', authenticateToken, somenteMasterAltera, async 
 router.put('/skus/:skuId', authenticateToken, somenteMasterAltera, async (req, res) => {
   const { skuId } = req.params;
   const { descricao, dimensoes, package_type_id, kit_parent_id, ativo, kit_components } = req.body;
+  const sku = req.body.sku === undefined ? undefined : normalizeSkuCode(req.body.sku);
+  if (sku !== undefined && !validSkuCode(sku)) return res.status(400).json({ error: SKU_CODE_ERROR });
+  const inTransaction = sku !== undefined || kit_components !== undefined;
 
   const skuOwnerCheck = await db.query('SELECT user_id, is_kit FROM public.skus WHERE id = $1', [skuId]);
   if (skuOwnerCheck.rows.length === 0) {
@@ -791,9 +800,21 @@ router.put('/skus/:skuId', authenticateToken, somenteMasterAltera, async (req, r
   try {
     const client = await db.pool.connect();
     try {
-      if (kit_components !== undefined) {
-        await client.query('BEGIN');
+      if (inTransaction) await client.query('BEGIN');
+      if (sku !== undefined) {
+        await lockSkuCodes(client, skuOwnerId);
+        const current = await client.query('SELECT sku FROM public.skus WHERE id = $1 AND user_id = $2 FOR UPDATE', [skuId, skuOwnerId]);
+        if (!current.rowCount) {
+          await client.query('ROLLBACK');
+          return res.status(404).json({ error: 'SKU não encontrado.' });
+        }
+        if (sku !== current.rows[0].sku && await skuCodeExists(client, skuOwnerId, sku, skuId)) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({ error: `O SKU '${sku}' já existe para este cliente.`, code: 'sku_duplicado' });
+        }
+      }
 
+      if (kit_components !== undefined) {
         await client.query('DELETE FROM public.sku_kit_components WHERE kit_sku_id = $1', [skuId]);
 
         if (kit_components && kit_components.length > 0) {
@@ -817,6 +838,11 @@ router.put('/skus/:skuId', authenticateToken, somenteMasterAltera, async (req, r
       const updateValues = [];
       let paramCounter = 1;
 
+      if (sku !== undefined) {
+        updateFields.push(`sku = $${paramCounter}`);
+        updateValues.push(sku);
+        paramCounter++;
+      }
       if (descricao !== undefined) {
         updateFields.push(`descricao = $${paramCounter}`);
         updateValues.push(descricao);
@@ -853,7 +879,7 @@ router.put('/skus/:skuId', authenticateToken, somenteMasterAltera, async (req, r
       if (updateFields.length === 1) {
         const q = `SELECT * FROM public.skus WHERE id = $1`;
         const { rows } = await client.query(q, [skuId]);
-        if (kit_components !== undefined) {
+        if (inTransaction) {
           await client.query('COMMIT');
         }
         return res.json(rows[0] ? { ...rows[0], peso_kg: pesoComoNumero(rows[0].peso_kg) } : rows[0]);
@@ -868,20 +894,23 @@ router.put('/skus/:skuId', authenticateToken, somenteMasterAltera, async (req, r
       `;
       const { rows } = await client.query(query, updateValues);
       if (rows.length === 0) {
-        if (kit_components !== undefined) await client.query('ROLLBACK');
+        if (inTransaction) await client.query('ROLLBACK');
         return res.status(404).json({ error: 'SKU não encontrado.' });
       }
 
-      if (kit_components !== undefined) await client.query('COMMIT');
+      if (inTransaction) await client.query('COMMIT');
 
       res.json({ ...rows[0], peso_kg: pesoComoNumero(rows[0].peso_kg) });
     } catch (error) {
-      if (kit_components !== undefined) await client.query('ROLLBACK');
+      if (inTransaction) await client.query('ROLLBACK');
       throw error;
     } finally {
       client.release();
     }
   } catch (error) {
+    if (sku !== undefined && error.code === '23505' && error.constraint === 'skus_user_id_sku_key') {
+      return res.status(409).json({ error: `O SKU '${sku}' já existe para este cliente.`, code: 'sku_duplicado' });
+    }
     console.error('Erro ao atualizar SKU:', error);
     res.status(500).json({ error: 'Erro interno ao atualizar SKU.' });
   }
