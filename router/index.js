@@ -33,6 +33,7 @@ router.use('/settings', settingsRouter);
 router.use('/services', servicesRouter);
 router.use('/storage', storageRouter);
 router.use('/billing', billingRouter);
+router.use('/management', require('./management'));
 router.use('/history', historyRoutes); // Registra a nova rota
 router.use('/kit-parent', kitParentRouter);
 router.use('/returns', returnsRouter);

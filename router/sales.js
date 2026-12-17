@@ -5004,3 +5004,4 @@ router.post('/webhook/ml', async (req, res) => {
 });
 
 module.exports = router;
+module.exports.managementSales = require('../utils/managementSales')({ mode: U_SHIPPING_MODE, shipped: U_SHIPPED, pending: U_PENDING, cancelled: U_CANCELLED });
