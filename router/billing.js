@@ -22,6 +22,9 @@ const {
   moneyCents,
 } = require('../utils/billingSafety');
 const { montarDescricaoCobranca, formatarReais, LIMITE_DESCRICAO_ASAAS } = require('../utils/billingDescription');
+const {
+  refreshInvoiceTotal, validItemId, lockManualItem, invoiceIsLocked, recordItemReceipt,
+} = require('../utils/invoiceItemReceipts');
 
 const router = express.Router();
 
@@ -291,7 +294,7 @@ async function calculateAndSaveInvoice(client, uid, period) {
    * passam todos por esta função.
    */
   const existente = await client.query(
-    'SELECT closed_at FROM public.invoices WHERE uid = $1 AND period = $2',
+    'SELECT closed_at FROM public.invoices WHERE uid = $1 AND period = $2 FOR UPDATE',
     [uid, period]
   );
   if (existente.rows[0]?.closed_at) {
@@ -333,7 +336,6 @@ async function calculateAndSaveInvoice(client, uid, period) {
     year,
     month,
   });
-  let autoTotal = autoItems.reduce((sum, item) => sum + item.total_price, 0);
 
   // === 3) Expedições do período, filtradas por processed_at (data real da
   // expedição) e não por sale_date, que colocava a venda no mês errado. ===
@@ -361,7 +363,6 @@ async function calculateAndSaveInvoice(client, uid, period) {
         type: 'shipment',
         service_id: null
       });
-      autoTotal += total;
     }
   }
 
@@ -390,8 +391,10 @@ async function calculateAndSaveInvoice(client, uid, period) {
     VALUES ($1, $2, $3, 0, 'pending')
     ON CONFLICT (uid, period) DO UPDATE
       SET due_date = EXCLUDED.due_date
+      WHERE invoices.closed_at IS NULL
     RETURNING id;
   `, [uid, period, dueDate]);
+  if (!upsertRes.rowCount) return { recalculada: false, motivo: 'competencia_fechada' };
   const invoiceId = upsertRes.rows[0].id;
 
   // === 5) Remove SOMENTE itens automáticos e recria ===
@@ -410,14 +413,7 @@ async function calculateAndSaveInvoice(client, uid, period) {
   }
 
   // === 6) Recalcula total: automáticos + manuais ===
-  const manualSumRes = await client.query(`
-    SELECT COALESCE(SUM(total_price), 0) AS sum
-    FROM public.invoice_items
-    WHERE invoice_id = $1 AND type = 'manual';
-  `, [invoiceId]);
-
-  const newTotal = autoTotal + parseFloat(manualSumRes.rows[0].sum || 0);
-  await client.query(`UPDATE public.invoices SET total_amount = $1 WHERE id = $2;`, [newTotal, invoiceId]);
+  const newTotal = await refreshInvoiceTotal(client, invoiceId);
 
   return { recalculada: true, invoiceId, total: newTotal };
 }
@@ -453,12 +449,16 @@ router.get('/invoices/:uid', authenticateToken, async (req, res) => {
                'unit', it.unit,
                'unit_price', it.unit_price,
                'total_price', it.total_price,
+               'received_amount', it.received_amount,
+               'balance_due', it.balance_due,
+               'receipts', COALESCE(receipts.receipts, '[]'::jsonb),
                'type', it.type,
                'service_id', it.service_id,
                'service_date', it.service_date
              ) ORDER BY it.type, it.id) FILTER (WHERE it.id IS NOT NULL), '[]') AS items
       FROM public.invoices i
-      LEFT JOIN public.invoice_items it ON i.id = it.invoice_id
+      LEFT JOIN public.invoice_item_balances it ON i.id = it.invoice_id
+      LEFT JOIN public.manual_service_receipts receipts ON receipts.item_id = it.id
       WHERE i.uid = $1
       GROUP BY i.id
       ORDER BY i.period DESC;
@@ -545,8 +545,8 @@ router.get('/overview', authenticateToken, requireMaster, async (req, res) => {
         FROM public.users u
         LEFT JOIN public.invoices i ON i.uid = u.uid AND i.period = $1
         LEFT JOIN LATERAL (
-          SELECT COUNT(*)::int AS quantidade, COALESCE(SUM(it.total_price), 0) AS soma
-            FROM public.invoice_items it
+          SELECT COUNT(*)::int AS quantidade, COALESCE(SUM(it.balance_due), 0) AS soma
+            FROM public.invoice_item_balances it
            WHERE it.invoice_id = i.id
         ) itens ON TRUE
        WHERE u.role = 'cliente'
@@ -785,7 +785,7 @@ router.post('/add-manual-item', authenticateToken, requireMaster, async (req, re
      * assumindo que vai ter de reemitir a cobrança.
      */
     const fechada = await client.query(
-      'SELECT closed_at FROM public.invoices WHERE uid = $1 AND period = $2',
+      'SELECT closed_at FROM public.invoices WHERE uid = $1 AND period = $2 FOR UPDATE',
       [uid, period]
     );
     if (fechada.rows[0]?.closed_at) {
@@ -798,7 +798,11 @@ router.post('/add-manual-item', authenticateToken, requireMaster, async (req, re
     }
 
     // 3) Garante fatura do período (gera automáticos e preserva manuais)
-    await calculateAndSaveInvoice(client, uid, period);
+    const calculo = await calculateAndSaveInvoice(client, uid, period);
+    if (!calculo.recalculada) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Esta competência está fechada e não aceita novos lançamentos.', code: 'period_closed' });
+    }
 
     // 4) Obtém id da fatura
     const invRes = await client.query(`SELECT id FROM public.invoices WHERE uid = $1 AND period = $2`, [uid, period]);
@@ -820,12 +824,7 @@ router.post('/add-manual-item', authenticateToken, requireMaster, async (req, re
     `, [invoiceId, service.name, qty, service.unit || null, unitPrice, totalPrice, service.id, serviceDateSql]);
 
     // 7) Recalcula total da fatura (manual + automáticos)
-    const sumRes = await client.query(`
-      SELECT COALESCE(SUM(total_price), 0) AS sum
-      FROM public.invoice_items WHERE invoice_id = $1;
-    `, [invoiceId]);
-    const newTotal = parseFloat(sumRes.rows[0].sum || 0);
-    await client.query(`UPDATE public.invoices SET total_amount = $1 WHERE id = $2`, [newTotal, invoiceId]);
+    await refreshInvoiceTotal(client, invoiceId);
 
     await client.query('COMMIT');
     res.status(201).json({ ok: true, invoice_id: invoiceId });
@@ -936,8 +935,20 @@ router.patch('/invoices/:uid/:period/status', authenticateToken, requireMaster, 
  * Não existia forma de desfazer um lançamento errado a não ser no banco.
  * Restrito a itens 'manual': storage e shipment são recalculados automaticamente.
  */
+router.post('/manual-item/:itemId/receipts', authenticateToken, requireMaster, async (req, res) => {
+  try {
+    const { status, ...result } = await recordItemReceipt(req.params.itemId, req.body || {}, req.user.uid);
+    res.status(status).json(result);
+  } catch (error) {
+    if (error.code === 'billing_busy') return res.status(409).json({ error: error.message });
+    console.error('Erro ao registrar recebimento pontual:', error);
+    res.status(500).json({ error: 'Não foi possível registrar o pagamento. Tente novamente para conferir o mesmo envio.' });
+  }
+});
+
 router.delete('/manual-item/:itemId', authenticateToken, requireMaster, async (req, res) => {
   const { itemId } = req.params;
+  if (!validItemId(itemId)) return res.status(400).json({ error: 'Identificador inválido.' });
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
@@ -945,41 +956,22 @@ router.delete('/manual-item/:itemId', authenticateToken, requireMaster, async (r
     /* Traz o fechamento junto: remover um avulso muda o total, e numa
      * competência fechada isso quebraria o valor congelado pelo mesmo caminho
      * que o lançamento (ver a guarda em POST /add-manual-item). */
-    const { rows } = await client.query(`
-      SELECT it.id, it.invoice_id, it.type, i.closed_at, i.uid, i.period
-        FROM public.invoice_items it
-        JOIN public.invoices i ON i.id = it.invoice_id
-       WHERE it.id = $1
-    `, [itemId]);
-    if (rows.length === 0) {
+    const item = await lockManualItem(client, itemId);
+    if (!item) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Lançamento não encontrado.' });
     }
-    if (rows[0].type !== 'manual') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'Somente serviços avulsos podem ser removidos.' });
-    }
-    if (rows[0].closed_at) {
+    if (invoiceIsLocked(item) || Number(item.received_amount) > 0) {
       await client.query('ROLLBACK');
       return res.status(409).json({
-        error: `A competência ${rows[0].period} está fechada e o valor não pode mais mudar. `
-          + 'Reabra a competência antes de remover o lançamento.',
-        code: 'period_closed',
-        closedAt: rows[0].closed_at,
+        error: 'Só é possível remover um serviço sem recebimento de uma fatura aberta e sem cobrança vinculada.',
       });
     }
 
-    const invoiceId = rows[0].invoice_id;
+    const invoiceId = item.id;
     await client.query(`DELETE FROM public.invoice_items WHERE id = $1`, [itemId]);
 
-    const sumRes = await client.query(
-      `SELECT COALESCE(SUM(total_price), 0) AS sum FROM public.invoice_items WHERE invoice_id = $1`,
-      [invoiceId]
-    );
-    await client.query(
-      `UPDATE public.invoices SET total_amount = $1 WHERE id = $2`,
-      [parseFloat(sumRes.rows[0].sum || 0), invoiceId]
-    );
+    await refreshInvoiceTotal(client, invoiceId);
 
     await client.query('COMMIT');
     res.json({ ok: true, invoice_id: invoiceId });
@@ -1003,25 +995,23 @@ router.get('/all-manual-services', authenticateToken, requireMaster, async (req,
         ii.quantity,
         ii.unit_price,
         ii.total_price,
+        ii.received_amount, ii.balance_due, COALESCE(receipts.receipts, '[]'::jsonb) AS receipts,
         i.period,
         u.name AS client_name,
         u.email AS client_email
-      FROM public.invoice_items ii
+      FROM public.invoice_item_balances ii
+      LEFT JOIN public.manual_service_receipts receipts ON receipts.item_id = ii.id
       JOIN public.invoices i ON i.id = ii.invoice_id
       JOIN public.users u ON u.uid = i.uid
       WHERE ii.type = 'manual'
       ORDER BY ii.service_date DESC NULLS LAST, i.period DESC, ii.id DESC;
     `);
     res.json(rows.map(r => ({
-      id: r.id,
-      service_date: r.service_date,
-      description: r.description,
-      quantity: r.quantity,
+      ...r,
       unit_price: parseFloat(r.unit_price),
       total_price: parseFloat(r.total_price),
-      period: r.period,
-      client_name: r.client_name,
-      client_email: r.client_email
+      balance_due: parseFloat(r.balance_due),
+      received_amount: parseFloat(r.received_amount),
     })));
   } catch (err) {
     console.error('Erro ao buscar histórico de serviços manuais:', err);
@@ -1579,8 +1569,10 @@ async function carregarFaturaParaCobranca(uid, period, executor = db) {
 /** Itens da fatura, na ordem em que foram gravados (a montagem reordena por tipo). */
 async function carregarItensDaFatura(invoiceId, executor = db) {
   const { rows } = await executor.query(`
-    SELECT id, description, quantity, unit, unit_price, total_price, type
-      FROM public.invoice_items
+    SELECT id, CASE WHEN received_amount > 0 THEN description || ' (saldo)' ELSE description END AS description,
+           quantity, unit, CASE WHEN received_amount = 0 THEN unit_price END AS unit_price,
+           balance_due AS total_price, type
+      FROM public.invoice_item_balances
      WHERE invoice_id = $1
      ORDER BY id
   `, [invoiceId]);

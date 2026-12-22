@@ -2080,6 +2080,9 @@ async function initializeDatabase() {
         await require('./postgres').query(
             await require('node:fs/promises').readFile(require('node:path').join(__dirname, '../migrations/gestao.sql'), 'utf8'),
         );
+        await require('./postgres').query(
+            await require('node:fs/promises').readFile(require('node:path').join(__dirname, '../migrations/recebimentos-pontuais.sql'), 'utf8'),
+        );
         // Fora da transação de schema, para não disputar lock com as telas.
         await applyUnifiedSalesView();
         await seedInitialData();

@@ -326,8 +326,8 @@ class BillingQueryBuilder {
 
         // 8. Recalcula total: automáticos + manuais
         const manualSumRes = await client.query(`
-            SELECT COALESCE(SUM(total_price), 0) AS sum
-            FROM public.invoice_items
+            SELECT COALESCE(SUM(balance_due), 0) AS sum
+            FROM public.invoice_item_balances
             WHERE invoice_id = $1 AND type = 'manual';
         `, [invoiceId]);
 

@@ -18,12 +18,17 @@ const amount = (value, min = 0, max = 9999999999.99) => typeof value === 'number
   Math.abs(value * 100 - Math.round(value * 100)) < 0.001;
 const text = (value) => typeof value === 'string' ? value.trim() : '';
 const month = (req) => req.query.mes || hojeNoBrasil().slice(0, 7);
+const cadastroId = (value) => Number.isInteger(value) && value > 0 && value <= 2147483647;
+const tiposCadastro = new Set(['categoria', 'subcategoria', 'forma', 'banco']);
 
 function handle(fn) {
   return async (req, res) => {
     try {
       await fn(req, res);
     } catch (error) {
+      if (error.constraint === 'gestao_cadastros_nome_unico') {
+        return res.status(409).json({ error: 'Já existe um cadastro com esse nome.' });
+      }
       console.error('Falha na gestão CyberDock:', error.message);
       res.status(500).json({ error: 'Não foi possível concluir a operação da gestão.' });
     }
@@ -46,14 +51,19 @@ router.get('/', handle(async (req, res) => {
       WITH meses AS (
         SELECT generate_series($1::date - interval '5 months', $1::date, interval '1 month')::date mes
       ), faturas AS (
-        SELECT period, SUM(total_amount)::float8 receita,
+        SELECT period, SUM(total_amount + COALESCE(p.received, 0))::float8 receita,
                SUM(total_amount) FILTER (WHERE closed_at IS NULL AND status <> 'paid')::float8 rascunhos,
-               COUNT(*) FILTER (WHERE total_amount > 0)::int clientes,
+               COUNT(*) FILTER (WHERE total_amount + COALESCE(p.received, 0) > 0)::int clientes,
                SUM(total_amount) FILTER (WHERE status = 'paid')::float8 quitadas,
                SUM(total_amount) FILTER (WHERE status <> 'paid' AND (closed_at IS NOT NULL OR asaas_payment_id IS NOT NULL))::float8 aberto,
                SUM(total_amount) FILTER (WHERE status <> 'paid' AND due_date < $3::date AND (closed_at IS NOT NULL OR asaas_payment_id IS NOT NULL))::float8 vencido,
                COUNT(*) FILTER (WHERE status <> 'paid' AND total_amount > 0 AND due_date < $3::date AND (closed_at IS NOT NULL OR asaas_payment_id IS NOT NULL))::int inadimplentes
-          FROM public.invoices
+          FROM public.invoices i
+          LEFT JOIN LATERAL (
+            SELECT SUM(r.amount) received
+              FROM public.invoice_items it JOIN public.invoice_item_receipts r ON r.item_id = it.id
+             WHERE it.invoice_id = i.id
+          ) p ON TRUE
          WHERE period BETWEEN to_char($1::date - interval '5 months','YYYY-MM') AND to_char($1::date,'YYYY-MM')
            AND ($2 = '' OR uid = $2)
          GROUP BY period
@@ -62,9 +72,18 @@ router.get('/', handle(async (req, res) => {
          WHERE $2 = '' AND competencia BETWEEN ($1::date - interval '5 months') AND $1::date AND cancelado_em IS NULL
          GROUP BY competencia
       ), recebimentos AS (
-        SELECT to_char(payment_date,'YYYY-MM') mes, SUM(total_amount)::float8 total FROM public.invoices
-         WHERE status = 'paid' AND payment_date >= $1::date - interval '5 months'
-           AND payment_date < $1::date + interval '1 month' AND ($2 = '' OR uid = $2)
+        SELECT to_char(dia,'YYYY-MM') mes, SUM(valor)::float8 total
+          FROM (
+            SELECT payment_date dia, total_amount valor FROM public.invoices
+             WHERE status = 'paid' AND ($2 = '' OR uid = $2)
+            UNION ALL
+            SELECT r.received_on, r.amount
+              FROM public.invoice_item_receipts r
+              JOIN public.invoice_items it ON it.id = r.item_id
+              JOIN public.invoices i ON i.id = it.invoice_id
+             WHERE $2 = '' OR i.uid = $2
+          ) valores
+         WHERE dia >= $1::date - interval '5 months' AND dia < $1::date + interval '1 month'
          GROUP BY 1
       )
       SELECT to_char(m.mes,'YYYY-MM') mes, f.receita, f.rascunhos, f.clientes,
@@ -90,10 +109,16 @@ router.get('/', handle(async (req, res) => {
        GROUP BY 1,2 ORDER BY valor DESC, nome
     `, [mes, uid]),
     db.query(`
-      SELECT id, descricao, categoria, valor::float8 valor, vencimento::text, pagamento::text
-        FROM public.gestao_despesas
-       WHERE competencia = $1::date AND cancelado_em IS NULL AND $2 = ''
-       ORDER BY id DESC
+      SELECT d.id, d.descricao, COALESCE(c.nome, d.categoria) categoria, d.valor::float8 valor,
+             to_char(d.competencia, 'YYYY-MM') competencia, d.vencimento::text, d.pagamento::text,
+             d.forma_id, d.banco_id, s.nome subcategoria, f.nome forma, b.nome banco
+        FROM public.gestao_despesas d
+        LEFT JOIN public.gestao_cadastros c ON c.id = d.categoria_id
+        LEFT JOIN public.gestao_cadastros s ON s.id = d.subcategoria_id
+        LEFT JOIN public.gestao_cadastros f ON f.id = d.forma_id
+        LEFT JOIN public.gestao_cadastros b ON b.id = d.banco_id
+       WHERE d.competencia = $1::date AND d.cancelado_em IS NULL AND $2 = ''
+       ORDER BY d.id DESC
     `, [inicio, uid]),
     db.query(`
       SELECT orcamento::float8 orcamento, distribuicao::float8 distribuicao,
@@ -101,7 +126,9 @@ router.get('/', handle(async (req, res) => {
         FROM public.gestao_metas WHERE competencia = $1::date AND $2 = ''
     `, [inicio, uid]),
     db.query(`
-      SELECT u.uid, COALESCE(NULLIF(trim(u.name),''),u.email) nome, i.total_amount::float8 receita,
+      SELECT u.uid, COALESCE(NULLIF(trim(u.name),''),u.email) nome,
+             (i.total_amount + COALESCE((SELECT SUM(r.amount) FROM public.invoice_items it
+               JOIN public.invoice_item_receipts r ON r.item_id = it.id WHERE it.invoice_id = i.id), 0))::float8 receita,
              EXISTS (SELECT 1 FROM invoice_items it WHERE it.invoice_id = i.id AND it.type = 'storage' AND it.total_price > 0) armazenamento
         FROM public.users u LEFT JOIN public.invoices i ON i.uid = u.uid AND i.period = $1
        WHERE u.role <> 'master' AND (u.active OR i.id IS NOT NULL)
@@ -137,19 +164,74 @@ router.get('/', handle(async (req, res) => {
     metas: metas.rows[0] || {}, clientes: clientes.rows, vendas, full: full.rows, coletas: coletas.rows });
 }));
 
+router.get('/cadastros', handle(async (_req, res) => {
+  const { rows } = await db.query(`SELECT id, tipo, nome, categoria_id, ativo
+    FROM public.gestao_cadastros ORDER BY ativo DESC, lower(nome), id`);
+  res.json(rows);
+}));
+
+router.post('/cadastros', handle(async (req, res) => {
+  const { tipo, categoria_id = null } = req.body || {};
+  const nome = text(req.body?.nome);
+  if (!tiposCadastro.has(tipo) || !nome || nome.length > 80 ||
+      (tipo === 'subcategoria' ? !cadastroId(categoria_id) : categoria_id !== null)) {
+    return res.status(400).json({ error: 'Informe um nome e, para subcategoria, selecione a categoria.' });
+  }
+  const { rows: [item] } = await db.query(`
+    INSERT INTO public.gestao_cadastros (tipo, nome, categoria_id)
+    SELECT $1, $2, $3::integer
+     WHERE $3::integer IS NULL OR EXISTS (
+       SELECT 1 FROM public.gestao_cadastros WHERE id = $3 AND tipo = 'categoria' AND ativo
+     ) RETURNING id, tipo, nome, categoria_id, ativo
+  `, [tipo, nome, categoria_id]);
+  if (!item) return res.status(400).json({ error: 'Selecione uma categoria ativa.' });
+  res.status(201).json(item);
+}));
+
+router.patch('/cadastros/:id', handle(async (req, res) => {
+  const id = Number(req.params.id);
+  const { ativo } = req.body || {};
+  const nome = text(req.body?.nome);
+  if (!cadastroId(id) || !nome || nome.length > 80 || typeof ativo !== 'boolean') {
+    return res.status(400).json({ error: 'Informe o nome e a situação do cadastro.' });
+  }
+  const { rows: [item] } = await db.query(`
+    UPDATE public.gestao_cadastros SET nome = $2, ativo = $3 WHERE id = $1
+    RETURNING id, tipo, nome, categoria_id, ativo
+  `, [id, nome, ativo]);
+  if (!item) return res.status(404).json({ error: 'Cadastro não encontrado.' });
+  res.json(item);
+}));
+
 router.post('/despesas', handle(async (req, res) => {
-  const { mes, valor, vencimento, pagamento } = req.body || {};
+  const { mes, valor, vencimento, pagamento, categoria_id = null, subcategoria_id = null,
+    forma_id = null, banco_id = null } = req.body || {};
   const descricao = text(req.body?.descricao);
-  const categoria = text(req.body?.categoria);
-  if (!competenciaValida(mes) || !descricao || descricao.length > 180 || !categoria || categoria.length > 80 ||
+  const categoriaLegada = text(req.body?.categoria);
+  const categoriaValida = categoria_id === null
+    ? categoriaLegada && categoriaLegada.length <= 80 && subcategoria_id === null
+    : cadastroId(categoria_id);
+  if (!competenciaValida(mes) || !descricao || descricao.length > 180 || !categoriaValida ||
+      [subcategoria_id, forma_id, banco_id].some((id) => id !== null && !cadastroId(id)) ||
       !amount(valor, 0.01) || (vencimento && !date(vencimento)) ||
       (pagamento && (!date(pagamento) || pagamento > hojeNoBrasil()))) {
     return res.status(400).json({ error: 'Preencha descrição, categoria, valor e datas válidas.' });
   }
   const result = await db.query(`
-    INSERT INTO public.gestao_despesas (competencia, descricao, categoria, valor, vencimento, pagamento, criado_por)
-    VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id
-  `, [mes + '-01', descricao, categoria, valor, vencimento || null, pagamento || null, req.user.uid]);
+    INSERT INTO public.gestao_despesas (competencia, descricao, categoria, valor, vencimento, pagamento, criado_por,
+                                      categoria_id, subcategoria_id, forma_id, banco_id)
+    SELECT $1, $2, COALESCE(c.nome, $11), $3, $4, $5, $6, c.id, $8, $9, $10
+      FROM (VALUES ($7::integer)) AS entrada(categoria_id)
+      LEFT JOIN public.gestao_cadastros c ON c.id = entrada.categoria_id AND c.tipo = 'categoria' AND c.ativo
+     WHERE (entrada.categoria_id IS NULL OR c.id IS NOT NULL)
+       AND ($8::integer IS NULL OR EXISTS (SELECT 1 FROM public.gestao_cadastros
+            WHERE id = $8 AND tipo = 'subcategoria' AND categoria_id = c.id AND ativo))
+       AND ($9::integer IS NULL OR EXISTS (SELECT 1 FROM public.gestao_cadastros WHERE id = $9 AND tipo = 'forma' AND ativo))
+       AND ($10::integer IS NULL OR EXISTS (SELECT 1 FROM public.gestao_cadastros WHERE id = $10 AND tipo = 'banco' AND ativo))
+    RETURNING id
+  `, [mes + '-01', descricao, valor, vencimento || null, pagamento || null, req.user.uid,
+    categoria_id, subcategoria_id, forma_id, banco_id, categoriaLegada]);
+  if (!result.rowCount) return res.status(400).json({ error: 'Confira se os cadastros estão ativos e se a subcategoria pertence à categoria.' });
   res.status(201).json(result.rows[0]);
 }));
 
@@ -157,17 +239,23 @@ router.patch('/despesas/:id', handle(async (req, res) => {
   if (!/^[1-9]\d{0,9}$/.test(req.params.id) || Number(req.params.id) > 2147483647) {
     return res.status(400).json({ error: 'Identificador inválido.' });
   }
-  const { acao, pagamento } = req.body || {};
+  const { acao, pagamento, forma_id, banco_id } = req.body || {};
   let result;
   if (acao === 'cancelar') {
     result = await db.query(`
       UPDATE public.gestao_despesas SET cancelado_em = now(), cancelado_por = $2
        WHERE id = $1 AND cancelado_em IS NULL
     `, [req.params.id, req.user.uid]);
-  } else if (acao === 'pagar' && date(pagamento) && pagamento <= hojeNoBrasil()) {
+  } else if (acao === 'pagar' && date(pagamento) && pagamento <= hojeNoBrasil() &&
+             [forma_id, banco_id].every((id) => id == null || cadastroId(id))) {
     result = await db.query(`
-      UPDATE public.gestao_despesas SET pagamento = $2 WHERE id = $1 AND cancelado_em IS NULL AND pagamento IS NULL
-    `, [req.params.id, pagamento]);
+      UPDATE public.gestao_despesas SET pagamento = $2, forma_id = COALESCE($3, forma_id), banco_id = COALESCE($4, banco_id)
+       WHERE id = $1 AND cancelado_em IS NULL AND pagamento IS NULL
+         AND ($3::integer IS NULL OR $3 = forma_id OR EXISTS (
+           SELECT 1 FROM public.gestao_cadastros WHERE id = $3 AND tipo = 'forma' AND ativo))
+         AND ($4::integer IS NULL OR $4 = banco_id OR EXISTS (
+           SELECT 1 FROM public.gestao_cadastros WHERE id = $4 AND tipo = 'banco' AND ativo))
+    `, [req.params.id, pagamento, forma_id ?? null, banco_id ?? null]);
   } else {
     return res.status(400).json({ error: 'Informe uma ação e uma data de pagamento válidas.' });
   }

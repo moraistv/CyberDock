@@ -1,6 +1,7 @@
 const express = require('express');
 const db = require('../utils/postgres');
 const { authenticateToken, requireMaster } = require('../utils/authMiddleware');
+const { refreshInvoiceTotal, validItemId, lockManualItem, invoiceIsLocked } = require('../utils/invoiceItemReceipts');
 
 const router = express.Router();
 
@@ -65,7 +66,10 @@ router.get('/contracts', authenticateToken, requireMaster, async (req, res) => {
  * @access  Private (Master)
  */
 router.get('/manual', authenticateToken, requireMaster, async (req, res) => {
-  const { clientId } = req.query;
+  const { clientId, period } = req.query;
+  if (period && (typeof period !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(period))) {
+    return res.status(400).json({ error: 'Competência inválida.' });
+  }
 
   let query = `
     SELECT
@@ -73,14 +77,19 @@ router.get('/manual', authenticateToken, requireMaster, async (req, res) => {
       ii.invoice_id,
       i.uid AS user_id,
       u.email AS user_email,
-      COALESCE(ml.nickname, u.email) AS user_nickname,
+      COALESCE(ml.nickname, NULLIF(trim(u.name), ''), u.email) AS user_nickname,
       ii.description,
       ii.quantity,
       ii.unit_price,
-      ii.service_date AS entry_date,
+      ii.service_date::text AS entry_date,
       ii.total_price,
+      ii.received_amount,
+      ii.balance_due,
+      COALESCE(receipts.receipts, '[]'::jsonb) AS receipts,
+      (i.closed_at IS NULL AND i.status <> 'paid' AND i.asaas_payment_id IS NULL) AS can_receive,
       i.period
-    FROM public.invoice_items ii
+    FROM public.invoice_item_balances ii
+    LEFT JOIN public.manual_service_receipts receipts ON receipts.item_id = ii.id
     JOIN public.invoices i ON ii.invoice_id = i.id
     JOIN public.users u ON i.uid = u.uid
     LEFT JOIN (
@@ -99,6 +108,10 @@ router.get('/manual', authenticateToken, requireMaster, async (req, res) => {
   if (clientId) {
     params.push(clientId);
     query += ` AND i.uid = $${params.length}`;
+  }
+  if (period) {
+    params.push(period);
+    query += ` AND i.period = $${params.length}`;
   }
 
   query += ' ORDER BY ii.service_date DESC NULLS LAST, ii.id DESC';
@@ -125,6 +138,7 @@ router.get('/manual', authenticateToken, requireMaster, async (req, res) => {
  */
 router.put('/manual/:id', authenticateToken, requireMaster, async (req, res) => {
   const { id } = req.params;
+  if (!validItemId(id)) return res.status(400).json({ error: 'Identificador inválido.' });
   const { description, quantity, unit_price, entry_date } = req.body;
 
   if (!description || quantity == null || unit_price == null || !entry_date) {
@@ -136,6 +150,12 @@ router.put('/manual/:id', authenticateToken, requireMaster, async (req, res) => 
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
+    const item = await lockManualItem(client, id);
+    if (!item || invoiceIsLocked(item) || Number(item.received_amount) > 0) {
+      await client.query('ROLLBACK');
+      if (!item) return res.status(404).json({ error: 'Serviço pontual não encontrado.' });
+      return res.status(409).json({ error: 'Só é possível editar um serviço sem recebimento de uma fatura aberta e sem cobrança vinculada.' });
+    }
     
     // Update invoice item
     const updateQuery = `
@@ -158,12 +178,7 @@ router.put('/manual/:id', authenticateToken, requireMaster, async (req, res) => 
 
     // Recalculate invoice total
     const invoiceId = rows[0].invoice_id;
-    const sumRes = await client.query(`
-      SELECT COALESCE(SUM(total_price), 0) AS sum
-      FROM public.invoice_items WHERE invoice_id = $1;
-    `, [invoiceId]);
-    const newTotal = parseFloat(sumRes.rows[0].sum || 0);
-    await client.query(`UPDATE public.invoices SET total_amount = $1 WHERE id = $2`, [newTotal, invoiceId]);
+    await refreshInvoiceTotal(client, invoiceId);
 
     await client.query('COMMIT');
     res.json(rows[0]);
@@ -183,21 +198,23 @@ router.put('/manual/:id', authenticateToken, requireMaster, async (req, res) => 
  */
 router.delete('/manual/:id', authenticateToken, requireMaster, async (req, res) => {
   const { id } = req.params;
+  if (!validItemId(id)) return res.status(400).json({ error: 'Identificador inválido.' });
 
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
     
     // Get invoice_id before deleting
-    const getInvoiceQuery = 'SELECT invoice_id FROM public.invoice_items WHERE id = $1 AND type = \'manual\'';
-    const invoiceResult = await client.query(getInvoiceQuery, [id]);
-    
-    if (invoiceResult.rows.length === 0) {
+    const item = await lockManualItem(client, id);
+    if (!item) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Serviço avulso não encontrado ou não é do tipo manual.' });
     }
     
-    const invoiceId = invoiceResult.rows[0].invoice_id;
+    if (invoiceIsLocked(item) || Number(item.received_amount) > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Só é possível excluir um serviço sem recebimento de uma fatura aberta e sem cobrança vinculada.' });
+    }
     
     // Delete the item
     const { rowCount } = await client.query(
@@ -211,12 +228,7 @@ router.delete('/manual/:id', authenticateToken, requireMaster, async (req, res) 
     }
     
     // Recalculate invoice total
-    const sumRes = await client.query(`
-      SELECT COALESCE(SUM(total_price), 0) AS sum
-      FROM public.invoice_items WHERE invoice_id = $1;
-    `, [invoiceId]);
-    const newTotal = parseFloat(sumRes.rows[0].sum || 0);
-    await client.query(`UPDATE public.invoices SET total_amount = $1 WHERE id = $2`, [newTotal, invoiceId]);
+    await refreshInvoiceTotal(client, item.id);
 
     await client.query('COMMIT');
     res.status(200).json({ message: 'Serviço avulso excluído com sucesso.' });
